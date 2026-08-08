@@ -1,68 +1,89 @@
-import requests
+"""Geocoding and walking-route helpers for the Streamlit application."""
+
+from __future__ import annotations
+
 from heapq import nsmallest
 from math import asin, cos, radians, sin, sqrt
+from typing import Iterable, Sequence
+
 import folium
 import networkx as nx
 import osmnx as ox
+import requests
 
-def get_long_lat_by_text(street, number):
-    url = "https://nominatim.openstreetmap.org/search"
-    params = {
-        'q': 'Москва, ' + street + ', ' + number,
-        'format': 'json',
-        'polygon': 1,
-        'addressdetails': 1
-    }
-    r = requests.get(url, params=params)
-    result = r.json()[0]
-    return float(result['lat']), float(result['lon'])
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+USER_AGENT = "moscow-leisure-analysis/1.0"
 
-    
-### FROM: https://stackoverflow.com/questions/59736682/find-nearest-location-coordinates-in-land-using-python
-def dist_between_two_points(name, *args):
-    lat1, lat2, long1, long2 = map(radians, args)
-    dist_lats = abs(lat2 - lat1) 
-    dist_longs = abs(long2 - long1) 
-    a = sin(dist_lats/2)**2 + cos(lat1) * cos(lat2) * sin(dist_longs/2)**2
-    c = asin(sqrt(a)) * 2
-    radius_earth = 6378
-    return { name : c * radius_earth }
-### END FROM
 
-def get_nearest(location, data):
-    result = {}
-    distance = [dist_between_two_points(p[0] + ". " + p[1], location[0], p[2], location[1], p[3]) for p in data]
-    for i in distance:
-        result.update(i)
-    return nsmallest(3, result, key = result.get)
+class GeocodingError(RuntimeError):
+    """Raised when an address cannot be resolved to coordinates."""
 
-def plot_path(start, end):
-    latitude_start, longitude_start = start
-    latitude_end, longitude_end = end
-    
-    # инициализируем граф
-    G = ox.graph_from_point(start, network_type='walk')
 
-    # Ищем ближайшие узлы в графе к начальной и конечной точкам
-    start_node = ox.distance.nearest_nodes(G, longitude_start, latitude_start)
-    end_node = ox.distance.nearest_nodes(G, longitude_end, latitude_end)
+def get_long_lat_by_text(street: str, number: str) -> tuple[float, float]:
+    """Resolve a Moscow address with OpenStreetMap's Nominatim service."""
+    query = ", ".join(part for part in ("Москва", street.strip(), number.strip()) if part)
+    if not street.strip():
+        raise GeocodingError("Введите название улицы.")
 
-    # Ищем самый короткий путь при помощи алгоритма Дейкстры
-    shortest_path = nx.shortest_path(G, start_node, end_node, weight='time')
+    try:
+        response = requests.get(
+            NOMINATIM_URL,
+            params={"q": query, "format": "jsonv2", "limit": 1},
+            headers={"User-Agent": USER_AGENT},
+            timeout=15,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise GeocodingError("Сервис геокодирования временно недоступен.") from exc
 
-    # Создаем Folium map с центром в старте
-    m = folium.Map(location=start, zoom_start=13)
+    if not result:
+        raise GeocodingError("Адрес не найден. Проверьте улицу и номер дома.")
 
-    # Добавлением маркера на стартовую и конечную метки
-    folium.Marker(location=start, icon=folium.Icon(color='green')).add_to(m)
-    folium.Marker(location=end, icon=folium.Icon(color='red')).add_to(m)
+    return float(result[0]["lat"]), float(result[0]["lon"])
 
-    # Отрисовка короткого пути
-    path_coordinates = [(G.nodes[node]['y'], G.nodes[node]['x']) for node in shortest_path]
-    folium.PolyLine(locations=path_coordinates, color='blue', weight=5).add_to(m)
-    
-    # Масштбирование
-    bounds = path_coordinates
-    m.fit_bounds(bounds)
 
-    return G, m
+def distance_km(point_a: Sequence[float], point_b: Sequence[float]) -> float:
+    """Return the great-circle distance between two latitude/longitude pairs."""
+    lat1, lon1 = map(radians, point_a)
+    lat2, lon2 = map(radians, point_b)
+    delta_lat = lat2 - lat1
+    delta_lon = lon2 - lon1
+    haversine = (
+        sin(delta_lat / 2) ** 2
+        + cos(lat1) * cos(lat2) * sin(delta_lon / 2) ** 2
+    )
+    return 2 * 6371.0088 * asin(sqrt(haversine))
+
+
+def get_nearest(
+    location: Sequence[float],
+    data: Iterable[tuple[str, str, float, float]],
+    limit: int = 3,
+) -> list[tuple[str, str, float, float, float]]:
+    """Return the nearest leisure places, including distance in kilometres."""
+    ranked = [
+        (name, address, float(lat), float(lon), distance_km(location, (lat, lon)))
+        for name, address, lat, lon in data
+    ]
+    return nsmallest(limit, ranked, key=lambda place: place[-1])
+
+
+def plot_path(start: Sequence[float], end: Sequence[float]) -> folium.Map:
+    """Build a walking-route map between two coordinates."""
+    graph = ox.graph_from_point(tuple(start), dist=5_000, network_type="walk")
+    start_node = ox.distance.nearest_nodes(graph, start[1], start[0])
+    end_node = ox.distance.nearest_nodes(graph, end[1], end[0])
+    route = nx.shortest_path(graph, start_node, end_node, weight="length")
+
+    route_map = folium.Map(location=start, zoom_start=13)
+    folium.Marker(start, tooltip="Начальная точка", icon=folium.Icon(color="green")).add_to(
+        route_map
+    )
+    folium.Marker(end, tooltip="Место досуга", icon=folium.Icon(color="red")).add_to(
+        route_map
+    )
+    coordinates = [(graph.nodes[node]["y"], graph.nodes[node]["x"]) for node in route]
+    folium.PolyLine(coordinates, color="#2563eb", weight=5).add_to(route_map)
+    route_map.fit_bounds(coordinates)
+    return route_map
